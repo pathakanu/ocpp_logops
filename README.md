@@ -14,9 +14,11 @@ Zero changes required to any Central System.
          ↓
   FastAPI backend persists to PostgreSQL
          ↓
-  LangGraph agents classify anomalies (M2+)
+  LangGraph classifier detects anomalies (F01–F12, shadow mode)
          ↓
-  Slack alerts, ops dashboard, daily digest
+  WebSocket push → live React dashboard
+         ↓
+  Slack alerts, daily digest (M3/M5 — not yet built)
 ```
 
 The only integration ask to any CPO: "Pipe your CSMS stdout to our collector."
@@ -27,19 +29,32 @@ The only integration ask to any CPO: "Pipe your CSMS stdout to our collector."
 
 ```
 ocpp_logops/
-├── collector/           # Python — log ingestion (stdin / file / HTTP / S3)
-│   ├── parser.py        # log line → ParsedEvent (the most critical file)
-│   ├── main.py          # entry point
-│   └── modes/           # tail.py · http_ingest.py · s3_poll.py
-├── backend/             # Python — FastAPI
+├── collector/            # Python — log ingestion (stdin / file / HTTP / S3)
+│   ├── parser.py         # log line → ParsedEvent (the most critical file)
+│   ├── main.py           # entry point
+│   └── modes/            # tail.py · http_ingest.py · s3_poll.py
+├── backend/               # Python — FastAPI
 │   ├── main.py
-│   ├── config.py        # all env vars (pydantic-settings)
-│   ├── database.py      # async SQLAlchemy engine
-│   ├── models/          # ORM: charger · event · anomaly · alert · digest
-│   ├── schemas/         # Pydantic I/O shapes
-│   └── routers/         # ingest · chargers · events · (anomalies · actions M2+)
-├── migrations/          # Alembic — version 001_initial_schema
-├── docker-compose.yml   # postgres + redis + backend
+│   ├── config.py          # all env vars (pydantic-settings)
+│   ├── database.py        # async SQLAlchemy engine
+│   ├── models/            # ORM: charger · event · anomaly · alert · digest
+│   ├── schemas/            # Pydantic I/O shapes
+│   ├── routers/            # ingest · chargers · events · transactions · anomalies · ws
+│   ├── agents/              # LangGraph anomaly classifier (M2)
+│   │   ├── graph.py         # detect → enrich → END
+│   │   ├── rules.py         # deterministic F01–F12 trigger logic
+│   │   ├── nodes.py         # detect_node / enrich_node
+│   │   ├── llm.py           # provider switch: gemini | anthropic | openai
+│   │   └── prompts/          # LLM enrichment prompt templates
+│   ├── workers/             # classifier_worker.py — runs the graph after each ingest
+│   └── websocket/            # manager.py — in-process WS broadcaster (no Redis yet)
+├── dashboard/              # React + Vite + TS — live ops dashboard (M4)
+│   └── src/
+│       ├── App.tsx           # 2×2 grid: chargers · anomalies · events · transactions
+│       ├── hooks/useWebSocket.ts
+│       └── components/        # ChargerGrid · AnomalyTable · EventFeed · TransactionList
+├── migrations/             # Alembic — 001 initial schema … 004 nullable message_type
+├── docker-compose.yml      # postgres + redis + backend
 ├── Makefile
 └── .env.example
 ```
@@ -49,13 +64,14 @@ ocpp_logops/
 ## Prerequisites
 
 - Python 3.12+
+- Node.js 18+ (for the dashboard)
 - PostgreSQL 16 (running with `urjza` user)
-- Redis 7+ (for M2+ pub/sub; optional for M1)
+- Redis 7+ (provisioned via Docker; not yet used by the app — reserved for future cross-process pub/sub)
 - The Go CSMS binary (`cs`) from `../cp-cs`
 
 ---
 
-## Quick start — M1 (log pipeline only)
+## Quick start
 
 ### 1. Environment
 
@@ -68,6 +84,11 @@ cp .env.example .env
 
 If you are using the existing Docker postgres from another project in this workspace,
 the credentials are typically `urjza:urjza_dev`. Update DATABASE_URL accordingly.
+
+For the anomaly classifier (M2) to enrich detections, set an LLM key — `GEMINI_API_KEY`
+(default provider), or switch `LLM_PROVIDER` to `anthropic` / `openai` and set the
+matching key. Without a key, enrichment silently falls back to the rule's default
+hypothesis (detection still works).
 
 ### 2. Install dependencies
 
@@ -84,6 +105,12 @@ Or with Make:
 
 ```bash
 make install
+```
+
+Dashboard dependencies:
+
+```bash
+cd dashboard && npm install
 ```
 
 ### 3. Create the database schema
@@ -118,10 +145,19 @@ curl http://localhost:8000/health   # → {"status": "ok"}
 curl http://localhost:8000/api/v1/chargers  # → []
 ```
 
-### 5. Run the collector (stdin pipe mode)
+### 5. Start the dashboard
 
 ```bash
-# Terminal 2 — from the cp-cs directory
+# Terminal 2
+cd dashboard
+npm run dev
+# → http://localhost:5173 (proxies /api and /ws to :8000)
+```
+
+### 6. Run the collector (stdin pipe mode)
+
+```bash
+# Terminal 3 — from the cp-cs directory
 cd ../cp-cs
 ./cs 2>&1 | BACKEND_INGEST_URL=http://localhost:8000/ingest \
              INTERNAL_SECRET=dev-secret \
@@ -136,13 +172,18 @@ source .venv/bin/activate
 cd ../cp-cs && ./cs 2>&1 | (cd ../ocpp_logops && python -m collector.main --mode stdin)
 ```
 
-After a charge point connects:
+After a charge point connects, the dashboard updates live over WebSocket. You can also
+poll the REST API directly:
+
 ```bash
 curl http://localhost:8000/api/v1/chargers
 # → [{"id": "CP-001", "is_online": true, "connectors": [...]}]
 
 curl "http://localhost:8000/api/v1/events?cp_id=CP-001&limit=20"
 # → last 20 events for CP-001
+
+curl http://localhost:8000/api/v1/anomalies?status=shadow
+# → shadow-mode anomaly detections (no alerts sent yet)
 ```
 
 ---
@@ -166,7 +207,7 @@ The parser never raises — unknown lines always return `event_type="unknown"`.
 
 ---
 
-## API reference (M1)
+## API reference
 
 | Method | Path | Description |
 |--------|------|-------------|
@@ -175,6 +216,9 @@ The parser never raises — unknown lines always return `event_type="unknown"`.
 | `GET` | `/api/v1/chargers` | List all chargers with connector states |
 | `GET` | `/api/v1/chargers/{id}` | Single charger detail |
 | `GET` | `/api/v1/events` | Event history — query params: `cp_id`, `event_type`, `since`, `until`, `limit` |
+| `GET` | `/api/v1/transactions/active` | List currently open charging sessions |
+| `GET` | `/api/v1/anomalies` | List anomaly detections — query params: `status` (`shadow`/`active`/`resolved`), `cp_id`, `limit` |
+| `WS` | `/ws` | Live push: `event_ingested`, `charger_update`, `anomaly_shadow` |
 
 ---
 
@@ -211,21 +255,76 @@ tail -F /var/log/csms/csms.log | curl -s -X POST \
 
 ---
 
+## Anomaly classifier (M2 — shadow mode)
+
+Every ingested event kicks off a background LangGraph run (`backend/workers/classifier_worker.py`):
+
+1. **`detect`** — deterministic rule checks against the trigger event, the CP's last 30 min
+   of events, its open transactions, and (for cross-charger checks) recent fleet-wide
+   `status_update` events. Rules live in `backend/agents/rules.py`.
+2. **`enrich`** — for each detection, an LLM call fills in a human-readable hypothesis and
+   recommended action (`backend/agents/prompts/classifier.py`). Falls back to the rule's
+   default hypothesis if the LLM call fails.
+
+Detections below `confidence < 0.6` are dropped. Everything else is persisted to the
+`anomalies` table with `status="shadow"` and broadcast to the dashboard — **no alerts are
+sent yet**; that's M3.
+
+| Code | Name | Trigger | Severity |
+|------|------|---------|----------|
+| F01 | Connector offline | `status_update` with `status=Faulted`/`Unavailable` | P0 |
+| F02 | Heartbeat timeout | No events for >3× expected heartbeat interval | P0 — *not implemented (needs a scheduler, M5)* |
+| F03 | Auth failure loop | ≥3 `authorize` events, no `start_transaction` in 10 min | P1 |
+| F04 | Transaction start fail | `authorize` not followed by `start_transaction` in 3 min | P1 |
+| F05 | Error code fault | `status_update` with `error_code ≠ NoError` | P0 |
+| F06 | Billing gap | `start_transaction` open >2 hrs with no `stop_transaction` | P1 |
+| F07 | Repeated disconnects | `cp_disconnected` ≥3 times in 30 min, same CP | P1 |
+| F08 | Meter values missing | Active transaction >15 min, no `meter_values` | P2 |
+| F09 | Connection flapping | `cp_disconnected` immediately after `cp_connected` | P1 |
+| F10 | Connector degradation | ≥3 `Faulted` status updates in the current 30-min window | P2 |
+| F11 | Multi-charger cascade | F01 on ≥3 chargers within 5 min | P0 |
+| F12 | Abnormal stop reason | `stop_transaction` reason=`PowerLoss`/`EVDisconnected`/`HardReset` | P1 |
+
+**Severity routing (deterministic — no LLM, not yet wired up):**
+- P0: Slack (urgent) + Jira (highest) + WhatsApp oncall
+- P1: Slack + Jira (high)
+- P2: Digest only — no immediate alert
+
+---
+
+## Dashboard (M4)
+
+React + Vite + TypeScript, no UI framework. A single 2×2 grid:
+
+- **Charger grid** — online/offline state, refreshed via REST poll (10s) + live `charger_update` WS events
+- **Anomaly table** — shadow detections, live via `anomaly_shadow` WS events
+- **Event feed** — raw ingested events, live via `event_ingested` WS events
+- **Transaction list** — open charging sessions, REST poll only
+
+The WebSocket manager (`backend/websocket/manager.py`) is an in-process singleton — it
+broadcasts to all connections held by the single backend process. It does **not** use
+Redis pub/sub, so it won't fan out correctly across multiple backend replicas yet.
+
+---
+
 ## Environment variables
 
-Copy `.env.example` to `.env`. Key variables for M1:
+Copy `.env.example` to `.env`. Key variables:
 
 | Variable | Required | Description |
-|----------|----------|-------------|
+|----------|----------|--------------|
 | `DATABASE_URL` | yes | asyncpg DSN |
 | `INTERNAL_SECRET` | yes | Shared secret between collector and backend |
 | `COLLECTOR_MODE` | no | `stdin` (default) \| `tail` \| `http` \| `s3` |
 | `BACKEND_INGEST_URL` | no | Default: `http://localhost:8000/ingest` |
-| `LLM_PROVIDER` | M2+ | `gemini` (default) \| `anthropic` \| `openai` |
-| `GEMINI_API_KEY` | M2+ | Default LLM provider |
-| `ANTHROPIC_API_KEY` | M2+ | Alternative LLM provider |
-| `SLACK_BOT_TOKEN` | M3+ | Slack alerting |
-| `LANGCHAIN_API_KEY` | M2+ | LangSmith tracing (cloud) |
+| `LLM_PROVIDER` | no | `gemini` (default) \| `anthropic` \| `openai` — used by the M2 classifier's enrichment step |
+| `GEMINI_API_KEY` | no | Default LLM provider |
+| `ANTHROPIC_API_KEY` | no | Alternative LLM provider |
+| `OPENAI_API_KEY` | no | Alternative LLM provider |
+| `LANGCHAIN_API_KEY` | no | LangSmith tracing (cloud), project `urjza-ops-intelligence` |
+| `REDIS_URL` | no | Provisioned but not consumed by the app yet |
+| `SLACK_BOT_TOKEN` | M3 | Slack alerting — not yet implemented |
+| `JIRA_*` / `WHATSAPP_*` | Phase 2 | Not yet implemented |
 
 ---
 
@@ -233,23 +332,35 @@ Copy `.env.example` to `.env`. Key variables for M1:
 
 | Milestone | Status | What it delivers |
 |-----------|--------|-----------------|
-| **M1** | In progress | Log parsing + DB ingestion, no agents |
-| **M2** | Planned | Anomaly classifier (shadow mode, no alerts) |
-| **M3** | Planned | Root cause analysis + Slack alerts |
-| **M4** | Planned | React ops dashboard with live WebSocket |
-| **M5** | Planned | Daily digest (07:00 IST APScheduler) |
-| **M6** | Planned | Production hardening, Docker Compose full stack |
+| **M1** | Done | Log parsing + DB ingestion |
+| **M2** | Done (shadow mode) | LangGraph anomaly classifier (F01, F03–F12), persisted with `status="shadow"`, no alerts sent |
+| **M3** | Planned | Root cause analysis refinement + Slack alerts (routing table exists, not wired up) |
+| **M4** | Done | React ops dashboard with live WebSocket updates |
+| **M5** | Planned | F02 heartbeat-timeout detection (needs a scheduler) + daily digest (07:00 IST) |
+| **M6** | Planned | Production hardening, Redis-backed WS fan-out, full Docker Compose stack |
 
 ---
 
-## M1 acceptance checklist
+## Acceptance checklist
 
+**M1**
 - [x] `./cs 2>&1 | python -m collector.main --mode stdin` runs without errors
 - [x] Every log line from CP-001 appears in `ocpp_events` within 2 seconds
 - [x] `GET /api/v1/chargers` returns CP-001 with online status and connector states
 - [x] `GET /api/v1/events?cp_id=CP-001&limit=20` returns last 20 events
 - [x] Parser unit tests: 41/41 passing (all 12 patterns + malformed lines)
 - [x] Unknown log lines → `event_type="unknown"`, never dropped, never crash
+
+**M2**
+- [x] Classifier runs as a background task after every `/ingest` call
+- [x] F01, F03–F12 detection logic implemented and rule-tested
+- [x] LLM enrichment adds hypothesis + recommended action, with graceful fallback on failure
+- [x] Detections persisted to `anomalies` table with `status="shadow"`; confidence < 0.6 dropped
+- [ ] F02 (heartbeat timeout) — requires a scheduler, deferred to M5
+
+**M4**
+- [x] Dashboard shows live chargers, anomalies, events, and active transactions
+- [x] WebSocket reconnect indicator ("Live" / "Reconnecting…")
 
 > Note: `connectors: []` is expected until the CP sends a `StatusNotification`.
 > Connector state populates on `status_update` events.
